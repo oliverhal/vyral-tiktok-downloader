@@ -7,6 +7,7 @@ organises by creator username, and serves a ZIP file.
 import csv
 import io
 import os
+import random
 import re
 import uuid
 import shutil
@@ -50,6 +51,13 @@ if not _INSTAGRAM_COOKIES_FILE and _INSTAGRAM_COOKIES_CONTENT:
     _INSTAGRAM_COOKIES_FILE = str(_cookie_tmp)
 
 INSTAGRAM_COOKIES_FILE = _INSTAGRAM_COOKIES_FILE
+
+# Instagram requests are authenticated with a real account's session, so
+# hammering them back-to-back looks like bot activity and risks that account
+# getting flagged/banned. Add jittered delay between Instagram requests to
+# make the traffic pattern look more human.
+INSTAGRAM_MIN_DELAY = float(os.environ.get("INSTAGRAM_MIN_DELAY_SECONDS", 4))
+INSTAGRAM_MAX_DELAY = float(os.environ.get("INSTAGRAM_MAX_DELAY_SECONDS", 9))
 
 # In-memory job store (fine for MVP — no database needed)
 jobs: dict = {}
@@ -107,15 +115,23 @@ def process_job(job_id: str):
     job_dir = DOWNLOAD_DIR / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
 
+    instagram_requests_made = 0
+
     for video in job["videos"]:
         video["status"] = "downloading"
         url = video["url"]
+        is_instagram = "instagram.com" in url
+
+        if is_instagram and instagram_requests_made > 0:
+            time.sleep(random.uniform(INSTAGRAM_MIN_DELAY, INSTAGRAM_MAX_DELAY))
 
         try:
             # --- Step 1: extract metadata ---------------------------------
             base_opts: dict = {"quiet": True, "no_warnings": True}
-            if "instagram.com" in url and INSTAGRAM_COOKIES_FILE and os.path.exists(INSTAGRAM_COOKIES_FILE):
+            if is_instagram and INSTAGRAM_COOKIES_FILE and os.path.exists(INSTAGRAM_COOKIES_FILE):
                 base_opts["cookiefile"] = INSTAGRAM_COOKIES_FILE
+            if is_instagram:
+                instagram_requests_made += 1
 
             with yt_dlp.YoutubeDL(base_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
@@ -151,7 +167,7 @@ def process_job(job_id: str):
                 "socket_timeout": 30,
                 "retries": 3,
             }
-            if "instagram.com" in url and INSTAGRAM_COOKIES_FILE and os.path.exists(INSTAGRAM_COOKIES_FILE):
+            if is_instagram and INSTAGRAM_COOKIES_FILE and os.path.exists(INSTAGRAM_COOKIES_FILE):
                 ydl_opts["cookiefile"] = INSTAGRAM_COOKIES_FILE
 
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
