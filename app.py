@@ -7,7 +7,6 @@ organises by creator username, and serves a ZIP file.
 import csv
 import io
 import os
-import random
 import re
 import uuid
 import shutil
@@ -19,6 +18,7 @@ from pathlib import Path
 from flask import Flask, request, jsonify, send_file, send_from_directory
 from flask_cors import CORS
 
+import requests
 import yt_dlp
 
 # ---------------------------------------------------------------------------
@@ -39,25 +39,12 @@ DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MAX_VIDEOS = int(os.environ.get("MAX_VIDEOS_PER_BATCH", 50))
 JOB_EXPIRY_HOURS = 2
 
-# Instagram cookies: prefer a file path, fall back to raw cookie content in env var.
-# On Railway (no persistent filesystem), set INSTAGRAM_COOKIES to the contents of
-# your cookies.txt file and leave INSTAGRAM_COOKIES_FILE unset.
-_INSTAGRAM_COOKIES_FILE = os.environ.get("INSTAGRAM_COOKIES_FILE", "")
-_INSTAGRAM_COOKIES_CONTENT = os.environ.get("INSTAGRAM_COOKIES", "")
-
-if not _INSTAGRAM_COOKIES_FILE and _INSTAGRAM_COOKIES_CONTENT:
-    _cookie_tmp = Path("/tmp/instagram_cookies.txt")
-    _cookie_tmp.write_text(_INSTAGRAM_COOKIES_CONTENT)
-    _INSTAGRAM_COOKIES_FILE = str(_cookie_tmp)
-
-INSTAGRAM_COOKIES_FILE = _INSTAGRAM_COOKIES_FILE
-
-# Instagram requests are authenticated with a real account's session, so
-# hammering them back-to-back looks like bot activity and risks that account
-# getting flagged/banned. Add jittered delay between Instagram requests to
-# make the traffic pattern look more human.
-INSTAGRAM_MIN_DELAY = float(os.environ.get("INSTAGRAM_MIN_DELAY_SECONDS", 4))
-INSTAGRAM_MAX_DELAY = float(os.environ.get("INSTAGRAM_MAX_DELAY_SECONDS", 9))
+# Instagram is scraped via Apify's hosted Instagram Scraper actor instead of
+# yt-dlp + a personal account's cookies. Apify runs it through their own
+# managed proxy pool, so there's no account-ban risk and no shared-IP rate
+# limiting on our side.
+APIFY_API_TOKEN = os.environ.get("APIFY_API_TOKEN", "")
+APIFY_INSTAGRAM_ACTOR = "apify~instagram-scraper"
 
 # In-memory job store (fine for MVP — no database needed)
 jobs: dict = {}
@@ -100,6 +87,29 @@ def username_from_url(url: str) -> str | None:
     return m.group(1) if m else None
 
 
+def apify_scrape_instagram(url: str) -> dict:
+    """Scrape a single Instagram post/reel via Apify's hosted Instagram Scraper actor."""
+    if not APIFY_API_TOKEN:
+        raise RuntimeError("APIFY_API_TOKEN is not configured.")
+
+    results_type = "reels" if ("/reel/" in url or "/reels/" in url) else "posts"
+
+    resp = requests.post(
+        f"https://api.apify.com/v2/acts/{APIFY_INSTAGRAM_ACTOR}/run-sync-get-dataset-items",
+        params={"token": APIFY_API_TOKEN},
+        json={"directUrls": [url], "resultsType": results_type, "resultsLimit": 1},
+        timeout=90,
+    )
+    resp.raise_for_status()
+    items = resp.json()
+    if not items:
+        raise RuntimeError(
+            "Apify returned no data for this URL — the post may be private, "
+            "deleted, or the link is invalid."
+        )
+    return items[0]
+
+
 # ---------------------------------------------------------------------------
 # Download worker (runs in a background thread)
 # ---------------------------------------------------------------------------
@@ -115,72 +125,95 @@ def process_job(job_id: str):
     job_dir = DOWNLOAD_DIR / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
 
-    instagram_requests_made = 0
-
     for video in job["videos"]:
         video["status"] = "downloading"
         url = video["url"]
         is_instagram = "instagram.com" in url
 
-        if is_instagram and instagram_requests_made > 0:
-            time.sleep(random.uniform(INSTAGRAM_MIN_DELAY, INSTAGRAM_MAX_DELAY))
-
         try:
-            # --- Step 1: extract metadata ---------------------------------
-            base_opts: dict = {"quiet": True, "no_warnings": True}
-            if is_instagram and INSTAGRAM_COOKIES_FILE and os.path.exists(INSTAGRAM_COOKIES_FILE):
-                base_opts["cookiefile"] = INSTAGRAM_COOKIES_FILE
             if is_instagram:
-                instagram_requests_made += 1
+                # --- Instagram: scrape + download via Apify -----------------
+                item = apify_scrape_instagram(url)
 
-            with yt_dlp.YoutubeDL(base_opts) as ydl:
-                info = ydl.extract_info(url, download=False)
+                username = (item.get("ownerUsername") or username_from_url(url) or "unknown").lstrip("@")
+                username_safe = sanitize(username)
 
-            username = (
-                info.get("uploader")
-                or info.get("creator")
-                or info.get("channel")
-                or username_from_url(info.get("webpage_url", url))
-                or username_from_url(url)
-                or "unknown"
-            )
-            username = username.lstrip("@")
-            username_safe = sanitize(username)
+                title = item.get("caption") or item.get("shortCode") or "video"
+                title_safe = sanitize(title, max_length=60)
+                video_id = item.get("shortCode") or str(item.get("id") or "")
 
-            title = info.get("title") or info.get("id") or "video"
-            title_safe = sanitize(title, max_length=60)
-            video_id = info.get("id", "")
+                user_dir = job_dir / username_safe
+                user_dir.mkdir(exist_ok=True)
 
-            # --- Step 2: create user folder --------------------------------
-            user_dir = job_dir / username_safe
-            user_dir.mkdir(exist_ok=True)
+                media_url = item.get("videoUrl") or item.get("displayUrl")
+                if not media_url:
+                    raise RuntimeError("No downloadable media found for this post.")
+                ext = "mp4" if item.get("videoUrl") else "jpg"
 
-            filename = f"{title_safe}_{video_id}" if video_id else title_safe
-            output_tpl = str(user_dir / f"{filename}.%(ext)s")
+                filename = f"{title_safe}_{video_id}" if video_id else title_safe
+                output_path = user_dir / f"{filename}.{ext}"
 
-            # --- Step 3: download video (HD, no watermark) -----------------
-            ydl_opts = {
-                "format": "best[ext=mp4]/best",
-                "outtmpl": output_tpl,
-                "quiet": True,
-                "no_warnings": True,
-                "socket_timeout": 30,
-                "retries": 3,
-            }
-            if is_instagram and INSTAGRAM_COOKIES_FILE and os.path.exists(INSTAGRAM_COOKIES_FILE):
-                ydl_opts["cookiefile"] = INSTAGRAM_COOKIES_FILE
+                media_resp = requests.get(media_url, stream=True, timeout=60)
+                media_resp.raise_for_status()
+                with open(output_path, "wb") as f:
+                    for chunk in media_resp.iter_content(chunk_size=256 * 1024):
+                        f.write(chunk)
 
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.download([url])
+                video["status"] = "done"
+                video["username"] = username
+                video["caption"] = (item.get("caption") or "")[:500]
+                video["views"] = item.get("videoViewCount") or item.get("videoPlayCount")
+                video["comments"] = item.get("commentsCount")
+                video["reposts"] = None
+                video["duration"] = item.get("videoDuration")
+                video["upload_date"] = item.get("timestamp") or ""
 
-            video["status"] = "done"
-            video["username"] = username
-            video["caption"] = (info.get("description") or info.get("title") or "")[:500]
-            video["views"] = info.get("view_count") or info.get("play_count")
-            video["comments"] = info.get("comment_count")
-            video["reposts"] = info.get("repost_count")
-            video["duration"] = info.get("duration")  # seconds
-            video["upload_date"] = info.get("upload_date") or ""  # YYYYMMDD
+            else:
+                # --- TikTok / YouTube Shorts / Facebook: yt-dlp -------------
+                with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+                    info = ydl.extract_info(url, download=False)
+
+                username = (
+                    info.get("uploader")
+                    or info.get("creator")
+                    or info.get("channel")
+                    or username_from_url(info.get("webpage_url", url))
+                    or username_from_url(url)
+                    or "unknown"
+                )
+                username = username.lstrip("@")
+                username_safe = sanitize(username)
+
+                title = info.get("title") or info.get("id") or "video"
+                title_safe = sanitize(title, max_length=60)
+                video_id = info.get("id", "")
+
+                user_dir = job_dir / username_safe
+                user_dir.mkdir(exist_ok=True)
+
+                filename = f"{title_safe}_{video_id}" if video_id else title_safe
+                output_tpl = str(user_dir / f"{filename}.%(ext)s")
+
+                ydl_opts = {
+                    "format": "best[ext=mp4]/best",
+                    "outtmpl": output_tpl,
+                    "quiet": True,
+                    "no_warnings": True,
+                    "socket_timeout": 30,
+                    "retries": 3,
+                }
+
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    ydl.download([url])
+
+                video["status"] = "done"
+                video["username"] = username
+                video["caption"] = (info.get("description") or info.get("title") or "")[:500]
+                video["views"] = info.get("view_count") or info.get("play_count")
+                video["comments"] = info.get("comment_count")
+                video["reposts"] = info.get("repost_count")
+                video["duration"] = info.get("duration")  # seconds
+                video["upload_date"] = info.get("upload_date") or ""  # YYYYMMDD
 
         except Exception as exc:
             video["status"] = "failed"
@@ -314,17 +347,8 @@ def get_status(job_id):
 
 @app.route("/api/debug")
 def debug():
-    cookie_file = INSTAGRAM_COOKIES_FILE
-    cookie_file_exists = bool(cookie_file and os.path.exists(cookie_file))
-    cookie_file_size = os.path.getsize(cookie_file) if cookie_file_exists else 0
-    cookie_env_set = bool(os.environ.get("INSTAGRAM_COOKIES", ""))
-    cookie_file_env_set = bool(os.environ.get("INSTAGRAM_COOKIES_FILE", ""))
     return jsonify({
-        "cookie_file_path": cookie_file or None,
-        "cookie_file_exists": cookie_file_exists,
-        "cookie_file_size_bytes": cookie_file_size,
-        "INSTAGRAM_COOKIES_env_set": cookie_env_set,
-        "INSTAGRAM_COOKIES_FILE_env_set": cookie_file_env_set,
+        "apify_token_set": bool(APIFY_API_TOKEN),
     })
 
 
