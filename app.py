@@ -34,7 +34,9 @@ app = Flask(__name__, static_folder=_static_dir, static_url_path="/static")
 app.secret_key = os.environ.get("SECRET_KEY", "vyral-labs-tiktok-downloader-default-key")
 CORS(app)
 
-SITE_PASSWORD = os.environ.get("SITE_PASSWORD", "Vyral.Labs123")
+# Set the real password via the SITE_PASSWORD env var — don't hardcode it here,
+# this file is in a public repo.
+SITE_PASSWORD = os.environ.get("SITE_PASSWORD", "changeme")
 
 DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR", "/tmp/vyral_downloads"))
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
