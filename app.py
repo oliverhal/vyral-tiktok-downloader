@@ -15,7 +15,7 @@ import threading
 import time
 from pathlib import Path
 
-from flask import Flask, request, jsonify, send_file, send_from_directory
+from flask import Flask, request, jsonify, send_file, send_from_directory, session, redirect, url_for
 from flask_cors import CORS
 
 import requests
@@ -31,7 +31,10 @@ _app_dir = os.path.dirname(os.path.abspath(__file__))
 _static_dir = "static" if os.path.isdir(os.path.join(_app_dir, "static")) else "."
 
 app = Flask(__name__, static_folder=_static_dir, static_url_path="/static")
+app.secret_key = os.environ.get("SECRET_KEY", "vyral-labs-tiktok-downloader-default-key")
 CORS(app)
+
+SITE_PASSWORD = os.environ.get("SITE_PASSWORD", "Vyral.Labs123")
 
 DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR", "/tmp/vyral_downloads"))
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -268,6 +271,87 @@ def process_job(job_id: str):
 # ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
+
+
+LOGIN_PAGE = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Vyral Labs — Login</title>
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  html, body {{
+    height: 100%;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    background: #09090b;
+    color: #fafafa;
+  }}
+  body {{ display: flex; align-items: center; justify-content: center; }}
+  .card {{
+    width: 100%;
+    max-width: 360px;
+    background: #18181b;
+    border: 1px solid #27272a;
+    border-radius: 12px;
+    padding: 32px;
+  }}
+  h1 {{ font-size: 20px; margin-bottom: 24px; text-align: center; }}
+  input {{
+    width: 100%;
+    background: #0f0f12;
+    border: 1px solid #27272a;
+    border-radius: 8px;
+    color: #fafafa;
+    padding: 12px 14px;
+    font-size: 15px;
+    margin-bottom: 12px;
+  }}
+  input:focus {{ outline: none; border-color: #8b5cf6; }}
+  button {{
+    width: 100%;
+    background: #8b5cf6;
+    border: none;
+    border-radius: 8px;
+    color: #fafafa;
+    padding: 12px 14px;
+    font-size: 15px;
+    font-weight: 600;
+    cursor: pointer;
+  }}
+  button:hover {{ background: #a78bfa; }}
+  .error {{ color: #ef4444; font-size: 13px; margin-bottom: 12px; text-align: center; }}
+</style>
+</head>
+<body>
+  <form class="card" method="POST">
+    <h1>Vyral Labs</h1>
+    {error_html}
+    <input type="password" name="password" placeholder="Password" autofocus>
+    <button type="submit">Enter</button>
+  </form>
+</body>
+</html>
+"""
+
+
+@app.before_request
+def require_login():
+    if request.endpoint in ("login", "static"):
+        return
+    if not session.get("authed"):
+        return redirect(url_for("login"))
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    error = ""
+    if request.method == "POST":
+        if request.form.get("password") == SITE_PASSWORD:
+            session["authed"] = True
+            return redirect(url_for("index"))
+        error = '<p class="error">Incorrect password.</p>'
+    return LOGIN_PAGE.format(error_html=error)
 
 
 @app.route("/")
