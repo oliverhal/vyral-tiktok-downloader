@@ -452,6 +452,7 @@ def get_status(job_id):
 def debug():
     return jsonify({
         "apify_token_set": bool(APIFY_API_TOKEN),
+        "yt_dlp_version": yt_dlp.version.__version__,
     })
 
 
