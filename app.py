@@ -7,7 +7,6 @@ organises by creator username, and serves a ZIP file.
 import csv
 import io
 import os
-import random
 import re
 import uuid
 import shutil
@@ -45,12 +44,15 @@ DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MAX_VIDEOS = int(os.environ.get("MAX_VIDEOS_PER_BATCH", 50))
 JOB_EXPIRY_HOURS = 2
 
-# Instagram is scraped via Apify's hosted Instagram Scraper actor instead of
-# yt-dlp + a personal account's cookies. Apify runs it through their own
-# managed proxy pool, so there's no account-ban risk and no shared-IP rate
-# limiting on our side.
+# Instagram and TikTok are scraped via Apify's hosted actors instead of yt-dlp.
+# yt-dlp's TikTok/Instagram extractors are in a constant arms race against
+# each platform's anti-bot challenges and break every few weeks; Apify runs
+# these through their own managed proxy pool and maintains the scrapers
+# themselves, so there's no account-ban risk and no shared-IP rate limiting
+# on our side.
 APIFY_API_TOKEN = os.environ.get("APIFY_API_TOKEN", "")
 APIFY_INSTAGRAM_ACTOR = "apify~instagram-scraper"
+APIFY_TIKTOK_ACTOR = "clockworks~tiktok-scraper"
 
 # In-memory job store (fine for MVP — no database needed)
 jobs: dict = {}
@@ -116,6 +118,32 @@ def apify_scrape_instagram(url: str) -> dict:
     return items[0]
 
 
+def apify_scrape_tiktok(url: str) -> dict:
+    """Scrape a single TikTok video via Apify's hosted TikTok Scraper actor.
+
+    shouldDownloadVideos re-hosts the video on Apify's own storage, since
+    TikTok's raw CDN links are short-lived and signed to the scraping
+    session — the Apify-hosted copy stays fetchable afterwards.
+    """
+    if not APIFY_API_TOKEN:
+        raise RuntimeError("APIFY_API_TOKEN is not configured.")
+
+    resp = requests.post(
+        f"https://api.apify.com/v2/acts/{APIFY_TIKTOK_ACTOR}/run-sync-get-dataset-items",
+        params={"token": APIFY_API_TOKEN},
+        json={"postURLs": [url], "shouldDownloadVideos": True, "resultsPerPage": 1},
+        timeout=180,
+    )
+    resp.raise_for_status()
+    items = resp.json()
+    if not items:
+        raise RuntimeError(
+            "Apify returned no data for this URL — the video may be private, "
+            "deleted, or the link is invalid."
+        )
+    return items[0]
+
+
 # ---------------------------------------------------------------------------
 # Download worker (runs in a background thread)
 # ---------------------------------------------------------------------------
@@ -135,9 +163,51 @@ def process_job(job_id: str):
         video["status"] = "downloading"
         url = video["url"]
         is_instagram = "instagram.com" in url
+        is_tiktok = "tiktok.com" in url
 
         try:
-            if is_instagram:
+            if is_tiktok:
+                # --- TikTok: scrape + download via Apify --------------------
+                item = apify_scrape_tiktok(url)
+
+                author = item.get("authorMeta") or {}
+                username = (author.get("name") or username_from_url(url) or "unknown").lstrip("@")
+                username_safe = sanitize(username)
+
+                video_id = str(item.get("id") or "")
+                title = item.get("text") or video_id or "video"
+                title_safe = sanitize(title, max_length=60)
+
+                user_dir = job_dir / username_safe
+                user_dir.mkdir(exist_ok=True)
+
+                media_urls = item.get("mediaUrls") or []
+                media_url = media_urls[0] if media_urls else None
+                if not media_url:
+                    raise RuntimeError("No downloadable media found for this video.")
+
+                filename = f"{title_safe}_{video_id}" if video_id else title_safe
+                output_path = user_dir / f"{filename}.mp4"
+
+                media_resp = requests.get(
+                    media_url, params={"token": APIFY_API_TOKEN}, stream=True, timeout=60
+                )
+                media_resp.raise_for_status()
+                with open(output_path, "wb") as f:
+                    for chunk in media_resp.iter_content(chunk_size=256 * 1024):
+                        f.write(chunk)
+
+                video_meta = item.get("videoMeta") or {}
+                video["status"] = "done"
+                video["username"] = username
+                video["caption"] = (item.get("text") or "")[:500]
+                video["views"] = item.get("playCount")
+                video["comments"] = item.get("commentCount")
+                video["reposts"] = item.get("shareCount")
+                video["duration"] = video_meta.get("duration")
+                video["upload_date"] = item.get("createTimeISO") or ""
+
+            elif is_instagram:
                 # --- Instagram: scrape + download via Apify -----------------
                 item = apify_scrape_instagram(url)
 
@@ -175,25 +245,9 @@ def process_job(job_id: str):
                 video["upload_date"] = item.get("timestamp") or ""
 
             else:
-                # --- TikTok / YouTube Shorts / Facebook: yt-dlp -------------
-                # TikTok's anti-bot challenge intermittently rejects requests fired
-                # back-to-back with no pacing; space them out and retry transient
-                # failures instead of giving up on the first bad response.
-                time.sleep(random.uniform(2, 5))
-
-                info = None
-                last_exc = None
-                for attempt in range(3):
-                    try:
-                        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
-                            info = ydl.extract_info(url, download=False)
-                        break
-                    except yt_dlp.utils.DownloadError as exc:
-                        last_exc = exc
-                        if attempt < 2:
-                            time.sleep(random.uniform(4, 9) * (attempt + 1))
-                if info is None:
-                    raise last_exc
+                # --- YouTube Shorts / Facebook: yt-dlp -----------------------
+                with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+                    info = ydl.extract_info(url, download=False)
 
                 username = (
                     info.get("uploader")
