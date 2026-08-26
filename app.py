@@ -7,6 +7,7 @@ organises by creator username, and serves a ZIP file.
 import csv
 import io
 import os
+import random
 import re
 import uuid
 import shutil
@@ -175,8 +176,24 @@ def process_job(job_id: str):
 
             else:
                 # --- TikTok / YouTube Shorts / Facebook: yt-dlp -------------
-                with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
-                    info = ydl.extract_info(url, download=False)
+                # TikTok's anti-bot challenge intermittently rejects requests fired
+                # back-to-back with no pacing; space them out and retry transient
+                # failures instead of giving up on the first bad response.
+                time.sleep(random.uniform(2, 5))
+
+                info = None
+                last_exc = None
+                for attempt in range(3):
+                    try:
+                        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+                            info = ydl.extract_info(url, download=False)
+                        break
+                    except yt_dlp.utils.DownloadError as exc:
+                        last_exc = exc
+                        if attempt < 2:
+                            time.sleep(random.uniform(4, 9) * (attempt + 1))
+                if info is None:
+                    raise last_exc
 
                 username = (
                     info.get("uploader")
